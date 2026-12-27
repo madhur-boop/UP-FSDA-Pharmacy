@@ -21,12 +21,25 @@ import {
   X
 } from 'lucide-react';
 
+function formatDateSafe(value, withTime = false) {
+  if (!value) return 'N/A';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return 'N/A';
+  return withTime
+    ? d.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })
+    : d.toLocaleDateString('en-IN');
+}
+
 export default function PublicStorePage() {
-  const { slug } = useParams();
+  const params = useParams();
+  const rawSlug = params?.slug;
+  const slug = Array.isArray(rawSlug) ? rawSlug[0] : rawSlug;
+
   const [store, setStore] = useState(null);
   const [medicines, setMedicines] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState('stock'); // 'stock' | 'audit'
   const [showQrModal, setShowQrModal] = useState(false);
@@ -42,19 +55,33 @@ export default function PublicStorePage() {
   const [inquirySuccess, setInquirySuccess] = useState(false);
 
   useEffect(() => {
-    if (slug) fetchStoreData();
+    if (slug) {
+      fetchStoreData(slug);
+    } else {
+      setLoading(false);
+    }
   }, [slug]);
 
-  async function fetchStoreData() {
+  async function fetchStoreData(currentSlug) {
     setLoading(true);
+    setFetchError('');
+
+    const cleanSlug = decodeURIComponent(String(currentSlug || ''))
+      .trim()
+      .toLowerCase();
+
     const { data: storeData, error } = await supabase
       .from('stores')
       .select('*')
-      .eq('slug', slug)
-      .single();
+      .eq('slug', cleanSlug)
+      .maybeSingle();
 
     if (error || !storeData) {
+      console.error('Store fetch failed:', error, { currentSlug, cleanSlug });
+      setFetchError(error?.message || `No store found for slug: ${cleanSlug}`);
       setStore(null);
+      setMedicines([]);
+      setAuditLogs([]);
       setLoading(false);
       return;
     }
@@ -62,23 +89,30 @@ export default function PublicStorePage() {
     setStore(storeData);
 
     // Fetch Medicines (RLS automatically blocks if expired > 7 days)
-    const { data: medsData } = await supabase
+    const { data: medsData, error: medsError } = await supabase
       .from('medicines')
       .select('*')
       .eq('store_id', storeData.id)
       .order('name', { ascending: true });
 
+    if (medsError) {
+      console.error('Medicines fetch failed:', medsError);
+    }
     setMedicines(medsData || []);
 
     // Fetch Recent Weekly Audit Logs
-    const { data: logsData } = await supabase
+    const { data: logsData, error: logsError } = await supabase
       .from('audit_logs')
       .select('*')
       .eq('store_id', storeData.id)
       .order('created_at', { ascending: false })
       .limit(10);
 
+    if (logsError) {
+      console.error('Audit logs fetch failed:', logsError);
+    }
     setAuditLogs(logsData || []);
+
     setLoading(false);
   }
 
@@ -86,7 +120,9 @@ export default function PublicStorePage() {
   function isStoreLocked(s) {
     if (!s) return true;
     if (s.is_manually_suspended) return true;
+    if (!s.subscription_end_date) return false;
     const endDate = new Date(s.subscription_end_date);
+    if (Number.isNaN(endDate.getTime())) return false;
     const graceLimit = new Date(endDate.getTime() + 7 * 24 * 60 * 60 * 1000);
     return new Date() > graceLimit;
   }
@@ -174,6 +210,9 @@ export default function PublicStorePage() {
           <p className="text-slate-600 mt-2 text-sm">
             Please verify the QR code or URL. No registered medical store exists at this link.
           </p>
+          {fetchError && (
+            <p className="text-[11px] text-slate-400 mt-3 break-all">{fetchError}</p>
+          )}
         </div>
       </div>
     );
@@ -212,7 +251,7 @@ export default function PublicStorePage() {
             UP FSDA Public Disclosure Portal • {store.store_type === 'hospital' ? 'Hospital Pharmacy Mode (PTR/PTC Enabled)' : 'Retail Pharmacy Mode'}
           </span>
           <span className="text-emerald-200">
-            Stock Updated: {new Date(store.last_stock_updated_at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
+            Stock Updated: {formatDateSafe(store.last_stock_updated_at, true)}
           </span>
         </div>
       </div>
@@ -266,7 +305,7 @@ export default function PublicStorePage() {
                   <p className="text-base font-bold text-slate-900 mt-1">{store.drug_license_no}</p>
                   {store.license_expiry && (
                     <p className="text-xs text-slate-600 mt-0.5">
-                      Valid Upto: {new Date(store.license_expiry).toLocaleDateString('en-IN')}
+                      Valid Upto: {formatDateSafe(store.license_expiry)}
                     </p>
                   )}
                 </div>
@@ -426,7 +465,7 @@ export default function PublicStorePage() {
                     </div>
                     <div className="text-right text-xs text-slate-500">
                       <p className="font-semibold text-emerald-700">{log.items_affected} items</p>
-                      <p>{new Date(log.created_at).toLocaleString('en-IN')}</p>
+                      <p>{formatDateSafe(log.created_at, true)}</p>
                     </div>
                   </div>
                 ))}
