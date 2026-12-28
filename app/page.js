@@ -1,19 +1,20 @@
 import Link from 'next/link';
+import LoginForm from '@/app/components/LoginForm';
 import {
   ShieldCheck,
   QrCode,
   FileSpreadsheet,
   MessageCircle,
-  ArrowRight,
   CheckCircle2,
   Building2,
-  PhoneCall
+  PhoneCall,
+  PlayCircle
 } from 'lucide-react';
 
 export const metadata = {
-  title: 'UP FSDA Pharmacy Compliance & QR Portal | Maheshwari Tech Solutions',
+  title: 'UP FSDA Pharmacy Compliance & Login Portal | MAHESHWARI TECH SOLUTIONS',
   description:
-    'Digital Drug License display, live medicine stock & MRP/PTC disclosure, and WhatsApp refill reminders for medical stores across Uttar Pradesh.'
+    'Authorized Login Portal for UP FSDA Pharmacy Compliance, Digital Drug License QR display, live medicine stock & WhatsApp refills by MAHESHWARI TECH SOLUTIONS.'
 };
 
 export default function HomePage() {
@@ -21,153 +22,158 @@ export default function HomePage() {
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       {/* Top Navbar */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-6xl mx-auto px-4 py-4 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-emerald-700 text-white flex items-center justify-center">
+        <div className="max-w-6xl mx-auto px-4 py-3.5 flex items-center justify-between gap-4">
+          <Link href="/" className="flex items-center gap-2.5 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-emerald-700 text-white flex items-center justify-center shrink-0">
               <ShieldCheck className="w-5 h-5" />
             </div>
-            <div>
-              <p className="font-bold text-slate-900 leading-tight">UP FSDA Pharmacy Portal</p>
-              <p className="text-[11px] text-slate-500 font-medium">
-                By Maheshwari Tech Solutions
+            <div className="min-w-0">
+              <p className="font-extrabold text-slate-900 leading-tight text-sm sm:text-base truncate">
+                UP FSDA Pharmacy Portal
+              </p>
+              <p className="text-[11px] text-emerald-800 font-bold tracking-wide uppercase truncate">
+                MAHESHWARI TECH SOLUTIONS
               </p>
             </div>
-          </div>
+          </Link>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2">
             <Link
-              href="/login"
-              className="text-xs sm:text-sm font-semibold text-slate-700 hover:text-slate-900 px-3 py-2 rounded-xl"
+              href="/demo"
+              className="inline-flex items-center gap-1.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs sm:text-sm font-bold px-3.5 py-2 rounded-xl transition"
             >
-              Store Login
+              <PlayCircle className="w-4 h-4" />
+              <span className="hidden sm:inline">View</span> Demo
             </Link>
-            <Link
-              href="/login"
-              className="inline-flex items-center gap-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-semibold px-4 py-2.5 rounded-xl shadow-sm"
+            <a
+              href="tel:+916397091397"
+              className="hidden sm:inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 px-3 py-2 rounded-xl border border-slate-200"
             >
-              Start 7-Day Free Trial <ArrowRight className="w-4 h-4" />
-            </Link>
+              <PhoneCall className="w-3.5 h-3.5 text-emerald-700" />
+              +91 63970 91397
+            </a>
           </div>
         </div>
       </header>
 
-      {/* Hero Section */}
+      {/* Main Split Home + Login Section */}
       <main className="flex-1">
-        <section className="max-w-6xl mx-auto px-4 pt-12 pb-14 md:pt-20 md:pb-20">
-          <div className="max-w-3xl">
-            <span className="inline-flex items-center gap-1.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold px-3 py-1.5 rounded-full">
-              <ShieldCheck className="w-3.5 h-3.5" /> UP FSDA Digital Disclosure Ready
-            </span>
-
-            <h1 className="text-3xl sm:text-5xl font-extrabold text-slate-900 tracking-tight mt-5 leading-tight">
-              Apne Medical Store ko banayein{' '}
-              <span className="text-emerald-700">100% UP FSDA Compliant</span> — ek Counter QR Code se.
-            </h1>
-
-            <p className="text-base sm:text-lg text-slate-600 mt-4 leading-relaxed">
-              Drug License (Form 20/21), Registered Pharmacist details, live medicine stock aur MRP/PTR transparency — sab kuch ek mobile-friendly QR page par, bina kisi heavy software ke.
-            </p>
-
-            <div className="mt-8 flex flex-wrap items-center gap-3.5">
-              <Link
-                href="/login"
-                className="inline-flex items-center gap-2 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold px-6 py-3.5 rounded-xl text-sm shadow-sm"
-              >
-                Apna Store Register Karein (7-Day Trial) <ArrowRight className="w-4 h-4" />
-              </Link>
-              <Link
-                href="/gupta-medical-store-budaun"
-                className="inline-flex items-center gap-2 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-semibold px-6 py-3.5 rounded-xl text-sm"
-              >
-                <QrCode className="w-4 h-4 text-emerald-700" /> Live Demo Store Dekhein
-              </Link>
-            </div>
-          </div>
-
-          {/* 3 Core Feature Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mt-14">
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
-              <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center">
-                <QrCode className="w-5 h-5" />
+        <section className="max-w-6xl mx-auto px-4 py-8 sm:py-12 lg:py-16">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-start">
+            {/* Left Column: Branding & Value Proposition */}
+            <div className="lg:col-span-7 space-y-6 order-2 lg:order-1">
+              <div className="inline-flex items-center gap-1.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold px-3 py-1.5 rounded-full">
+                <ShieldCheck className="w-3.5 h-3.5" /> UP FSDA Digital Disclosure Ready
               </div>
-              <h2 className="font-bold text-slate-900 text-lg mt-4">
-                Instant Counter QR & License Display
-              </h2>
-              <p className="text-sm text-slate-600 mt-2 leading-relaxed">
-                Customer ya FSDA inspector counter par QR scan karke turant Drug License, Pharmacist registration aur weekly audit log dekh sakte hain.
+
+              <div>
+                <p className="text-xs sm:text-sm font-extrabold tracking-widest text-emerald-700 uppercase">
+                  MAHESHWARI TECH SOLUTIONS
+                </p>
+                <h1 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold text-slate-900 tracking-tight mt-2 leading-tight">
+                  Medical Store Compliance{' '}
+                  <span className="text-emerald-700">& Counter QR Portal</span>
+                </h1>
+              </div>
+
+              <p className="text-sm sm:text-base text-slate-600 leading-relaxed max-w-2xl">
+                Drug License (Form 20/21), Registered Pharmacist details, live medicine stock aur MRP/PTR transparency — sab kuch ek mobile-friendly QR page par. Sirf authorized store owners apni Admin-issued Gmail ID & Password se login karein.
               </p>
-            </div>
 
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
-              <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center">
-                <FileSpreadsheet className="w-5 h-5" />
+              <div className="flex flex-wrap items-center gap-3">
+                <Link
+                  href="/demo"
+                  className="inline-flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-bold px-5 py-3 rounded-xl text-sm shadow-sm transition"
+                >
+                  <QrCode className="w-4 h-4 text-emerald-400" />
+                  Complete Interactive Demo Dekhein
+                </Link>
+                <a
+                  href="https://wa.me/916397091397?text=Namaste%20MAHESHWARI%20TECH%20SOLUTIONS%2C%20mujhe%20apne%20medical%20store%20ke%20liye%20UP%20FSDA%20Portal%20ka%20ID%20%26%20Password%20chahiye."
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-300 font-bold px-5 py-3 rounded-xl text-sm transition"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                  WhatsApp par ID Banwayein
+                </a>
               </div>
-              <h2 className="font-bold text-slate-900 text-lg mt-4">
-                Marg / Vyapar / Busy CSV Upload
-              </h2>
-              <p className="text-sm text-slate-600 mt-2 leading-relaxed">
-                Apne billing software se CSV export karke 10 second mein poora stock aur MRP/PTC update karein — automatic column detection ke saath.
-              </p>
-            </div>
 
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
-              <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center">
-                <MessageCircle className="w-5 h-5" />
+              {/* 3 Compact Feature Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
+                <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center">
+                    <QrCode className="w-4 h-4" />
+                  </div>
+                  <h2 className="font-bold text-slate-900 text-sm mt-3">Counter QR & License</h2>
+                  <p className="text-xs text-slate-600 mt-1">
+                    Instant Drug License, Pharmacist & weekly audit display.
+                  </p>
+                </div>
+
+                <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+                  <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center">
+                    <FileSpreadsheet className="w-4 h-4" />
+                  </div>
+                  <h2 className="font-bold text-slate-900 text-sm mt-3">Smart CSV Stock Upload</h2>
+                  <p className="text-xs text-slate-600 mt-1">
+                    Marg, Vyapar, Busy ya Excel CSV se 10 second mein update.
+                  </p>
+                </div>
+
+                <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+                  <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center">
+                    <MessageCircle className="w-4 h-4" />
+                  </div>
+                  <h2 className="font-bold text-slate-900 text-sm mt-3">WhatsApp Refills</h2>
+                  <p className="text-xs text-slate-600 mt-1">
+                    3 din pehle patient reminder & online inquiry alerts.
+                  </p>
+                </div>
               </div>
-              <h2 className="font-bold text-slate-900 text-lg mt-4">
-                WhatsApp Refill & Prescription Orders
-              </h2>
-              <p className="text-sm text-slate-600 mt-2 leading-relaxed">
-                Regular patients ko 3 din pehle WhatsApp refill reminder bhejein aur website se seedhe prescription inquiries receive karein.
-              </p>
-            </div>
-          </div>
 
-          {/* Retail + Hospital Modes Banner */}
-          <div className="mt-12 bg-white border border-slate-200 rounded-2xl p-6 md:p-8 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
-            <div className="space-y-2">
-              <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase text-emerald-700">
-                <Building2 className="w-4 h-4" /> Retail Medical Stores & Hospital Pharmacies
+              {/* Retail + Hospital Modes */}
+              <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1.5">
+                  <p className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase text-emerald-700">
+                    <Building2 className="w-3.5 h-3.5" /> Retail & Hospital Modes
+                  </p>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-700">
+                    <span className="inline-flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                      Retail: MRP & live stock
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                      Hospital: PTR + PTC/MRP
+                    </span>
+                  </div>
+                </div>
+                <div className="text-xs text-slate-600 sm:text-right shrink-0">
+                  <p className="font-extrabold text-slate-900">MAHESHWARI TECH SOLUTIONS</p>
+                  <p>Budaun & Bareilly, UP</p>
+                </div>
               </div>
-              <h3 className="text-xl font-bold text-slate-900">
-                Dono ke liye alag-alag compliance mode
-              </h3>
-              <ul className="text-sm text-slate-600 space-y-1 pt-1">
-                <li className="flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  Retail Mode: Clean MRP aur stock availability disclosure
-                </li>
-                <li className="flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  Hospital Mode: Transparent PTR (Purchase) + PTC/MRP disclosure
-                </li>
-              </ul>
             </div>
 
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 shrink-0 w-full md:w-auto">
-              <p className="text-xs font-bold text-slate-500 uppercase">Onboarding & Support</p>
-              <p className="font-bold text-slate-900 mt-1">Maheshwari Tech Solutions</p>
-              <p className="text-xs text-slate-600">Budaun & Bareilly, Uttar Pradesh</p>
-              <a
-                href="tel:+916397091397"
-                className="mt-3 inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 hover:underline"
-              >
-                <PhoneCall className="w-3.5 h-3.5" /> +91 63970 91397
-              </a>
+            {/* Right Column: Login Card (First on mobile!) */}
+            <div className="lg:col-span-5 order-1 lg:order-2 lg:sticky lg:top-24">
+              <LoginForm />
             </div>
           </div>
         </section>
       </main>
 
       {/* Footer */}
-      <footer className="bg-white border-t border-slate-200 py-6">
+      <footer className="bg-white border-t border-slate-200 py-5">
         <div className="max-w-6xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
           <p>
-            © {new Date().getFullYear()} <strong className="text-slate-800">Maheshwari Tech Solutions</strong> — Your Trusted Technology Partner
+            © {new Date().getFullYear()}{' '}
+            <strong className="text-slate-900">MAHESHWARI TECH SOLUTIONS</strong> — Your Trusted Technology Partner
           </p>
           <p>Built for UP FSDA Pharmacy Compliance</p>
         </div>
       </footer>
     </div>
   );
-} 
+}

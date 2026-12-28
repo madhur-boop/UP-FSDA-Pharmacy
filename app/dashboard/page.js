@@ -1,9 +1,18 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { supabase } from '@/lib/supabase';
+import Link from 'next/link';
+import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { fetchVerifiedIdentity } from '@/lib/authClient';
 import Papa from 'papaparse';
+import SuperAdminShell from '@/app/components/SuperAdminShell';
+import {
+  formatDateSafe,
+  getSubscriptionInfo,
+  parseNumber,
+  toWhatsAppNumber
+} from '@/lib/validation';
 import {
   ShieldCheck,
   Package,
@@ -17,9 +26,11 @@ import {
   ExternalLink,
   Download,
   Send,
-  Crown,
   CheckCircle2,
-  AlertTriangle
+  AlertTriangle,
+  Pencil,
+  Check,
+  X
 } from 'lucide-react';
 
 // Auto-detect CSV column headers from Marg / Vyapar / Busy / Standard CSV
@@ -39,20 +50,34 @@ function detectColumnMapping(headers) {
   };
 }
 
+function getReminderDateFallback(rem) {
+  if (rem.reminder_date) return rem.reminder_date;
+  if (!rem.start_date || !rem.duration_days) return '';
+  const start = new Date(rem.start_date);
+  if (Number.isNaN(start.getTime())) return '';
+  const days = Math.max(0, Number(rem.duration_days) - 3);
+  return new Date(start.getTime() + days * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+}
+
 export default function DashboardPage() {
   const router = useRouter();
+  const csvInputRef = useRef(null);
+
   const [loading, setLoading] = useState(true);
-  const [profile, setProfile] = useState(null);
+  const [authError, setAuthError] = useState('');
+  const [identity, setIdentity] = useState(null);
   const [store, setStore] = useState(null);
-  const [activeTab, setActiveTab] = useState('inventory'); // 'inventory' | 'inquiries' | 'reminders' | 'settings' | 'super_admin'
+  const [activeTab, setActiveTab] = useState('inventory'); // 'inventory' | 'inquiries' | 'reminders' | 'settings'
 
   // Store Owner Data
   const [medicines, setMedicines] = useState([]);
   const [inquiries, setInquiries] = useState([]);
   const [reminders, setReminders] = useState([]);
+  const [medSearch, setMedSearch] = useState('');
 
-  // Super Admin Data
-  const [allStores, setAllStores] = useState([]);
+  // Inline Edit Medicine State
+  const [editingMedId, setEditingMedId] = useState(null);
+  const [editMedValues, setEditMedValues] = useState({ selling_price: '', stock_qty: '' });
 
   // Single Medicine Form
   const [medForm, setMedForm] = useState({
@@ -86,85 +111,127 @@ export default function DashboardPage() {
   const [licenseFile, setLicenseFile] = useState(null);
   const [savingSettings, setSavingSettings] = useState(false);
 
-  useEffect(() => {
-    initDashboard();
-  }, []);
-
-  async function initDashboard() {
-    setLoading(true);
-    const { data: authData } = await supabase.auth.getUser();
-    const user = authData?.user;
-
-    if (!user) {
-      router.push('/login');
-      return;
-    }
-
-    const { data: prof } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', user.id)
-      .single();
-
-    setProfile(prof);
-
-    const { data: storeData } = await supabase
-      .from('stores')
-      .select('*')
-      .eq('owner_id', user.id)
-      .limit(1)
-      .maybeSingle();
-
-    if (storeData) {
-      setStore(storeData);
-      setSettingsForm(storeData);
-      await loadStoreResources(storeData.id);
-    }
-
-    if (prof?.role === 'super_admin') {
-      await loadAllStores();
-      if (!storeData) setActiveTab('super_admin');
-    }
-
-    setLoading(false);
-  }
-
-  async function loadStoreResources(storeId) {
-    const [{ data: meds }, { data: inqs }, { data: rems }] = await Promise.all([
+  const loadStoreResources = useCallback(async (storeId) => {
+    const [
+      { data: meds, error: medsErr },
+      { data: inqs, error: inqsErr },
+      { data: rems, error: remsErr }
+    ] = await Promise.all([
       supabase.from('medicines').select('*').eq('store_id', storeId).order('name'),
-      supabase.from('inquiries').select('*').eq('store_id', storeId).order('created_at', { ascending: false }),
-      supabase.from('refill_reminders').select('*').eq('store_id', storeId).order('reminder_date', { ascending: true })
+      supabase
+        .from('inquiries')
+        .select('*')
+        .eq('store_id', storeId)
+        .order('created_at', { ascending: false }),
+      supabase
+        .from('refill_reminders')
+        .select('*')
+        .eq('store_id', storeId)
+        .order('start_date', { ascending: true })
     ]);
+
+    if (medsErr) console.error('Medicines load error:', medsErr);
+    if (inqsErr) console.error('Inquiries load error:', inqsErr);
+    if (remsErr) console.error('Reminders load error:', remsErr);
 
     setMedicines(meds || []);
     setInquiries(inqs || []);
     setReminders(rems || []);
-  }
+  }, []);
 
-  async function loadAllStores() {
-    const { data } = await supabase
+  const initDashboard = useCallback(async () => {
+    setLoading(true);
+    setAuthError('');
+
+    if (!isSupabaseConfigured) {
+      router.replace('/login');
+      return;
+    }
+
+    // Step 1: Verify identity & role SERVER-SIDE first (bypasses RLS recursion & checks SUPER_ADMIN_EMAILS)
+    let verified;
+    try {
+      verified = await fetchVerifiedIdentity();
+    } catch (err) {
+      if (err.status === 401 || /session expired/i.test(err.message)) {
+        router.replace('/login');
+        return;
+      }
+      // Show clear diagnostic error rather than silently misrouting a Super Admin into a store view
+      setAuthError(err.message || 'Unable to verify your account role with the server.');
+      setLoading(false);
+      return;
+    }
+
+    setIdentity(verified);
+
+    // Step 2: Super Admin NEVER loads or attaches a pharmacy store dashboard!
+    if (verified.isSuperAdmin) {
+      setStore(null);
+      setSettingsForm(null);
+      setLoading(false);
+      return;
+    }
+
+    // Step 3: Store Owner loads ONLY their own assigned pharmacy store
+    const { data: storeData, error: storeErr } = await supabase
       .from('stores')
       .select('*')
-      .order('created_at', { ascending: false });
-    setAllStores(data || []);
-  }
+      .eq('owner_id', verified.user.id)
+      .limit(1)
+      .maybeSingle();
+
+    if (storeErr) {
+      setAuthError(`Failed to load your assigned store: ${storeErr.message}`);
+      setLoading(false);
+      return;
+    }
+
+    if (!storeData) {
+      await supabase.auth.signOut();
+      router.replace('/login');
+      return;
+    }
+
+    setStore(storeData);
+    setSettingsForm(storeData);
+    await loadStoreResources(storeData.id);
+
+    const urlTab =
+      typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('tab')
+        : null;
+
+    if (urlTab && ['inventory', 'inquiries', 'reminders', 'settings'].includes(urlTab)) {
+      setActiveTab(urlTab);
+    }
+
+    setLoading(false);
+  }, [loadStoreResources, router]);
+
+  useEffect(() => {
+    initDashboard();
+  }, [initDashboard]);
 
   async function handleLogout() {
     await supabase.auth.signOut();
-    router.push('/login');
+    router.push('/');
   }
 
   // Record UP FSDA Audit Log & Update Store Timestamp
   async function logComplianceUpdate(storeId, actionType, details, itemsAffected) {
-    await Promise.all([
-      supabase.from('audit_logs').insert([
-        { store_id: storeId, action_type: actionType, details, items_affected: itemsAffected }
-      ]),
+    const [{ error: logErr }, { error: storeErr }] = await Promise.all([
+      supabase
+        .from('audit_logs')
+        .insert([{ store_id: storeId, action_type: actionType, details, items_affected: itemsAffected }]),
       supabase
         .from('stores')
         .update({ last_stock_updated_at: new Date().toISOString() })
         .eq('id', storeId)
     ]);
+
+    if (logErr) console.error('Audit log error:', logErr);
+    if (storeErr) console.error('Store timestamp update error:', storeErr);
   }
 
   // Single Medicine Add
@@ -172,17 +239,26 @@ export default function DashboardPage() {
     e.preventDefault();
     if (!store) return;
 
+    const sellingPrice = parseNumber(medForm.selling_price);
+    const purchasePrice = parseNumber(medForm.purchase_price);
+    const stockQty = Math.max(0, parseInt(medForm.stock_qty, 10) || 0);
+
+    if (!medForm.name.trim() || sellingPrice <= 0) {
+      alert('Please enter a valid Medicine Name and positive MRP/Selling Price.');
+      return;
+    }
+
     const { error } = await supabase.from('medicines').insert([
       {
         store_id: store.id,
-        name: medForm.name,
-        salt_composition: medForm.salt_composition || null,
-        manufacturer: medForm.manufacturer || null,
-        batch_no: medForm.batch_no || null,
-        expiry_date: medForm.expiry_date || null,
-        purchase_price: Number(medForm.purchase_price || 0),
-        selling_price: Number(medForm.selling_price),
-        stock_qty: Number(medForm.stock_qty || 0)
+        name: medForm.name.trim(),
+        salt_composition: medForm.salt_composition.trim() || null,
+        manufacturer: medForm.manufacturer.trim() || null,
+        batch_no: medForm.batch_no.trim() || null,
+        expiry_date: medForm.expiry_date.trim() || null,
+        purchase_price: Math.max(0, purchasePrice),
+        selling_price: sellingPrice,
+        stock_qty: stockQty
       }
     ]);
 
@@ -191,7 +267,7 @@ export default function DashboardPage() {
       return;
     }
 
-    await logComplianceUpdate(store.id, 'Single Medicine Added', medForm.name, 1);
+    await logComplianceUpdate(store.id, 'Single Medicine Added', medForm.name.trim(), 1);
     setMedForm({
       name: '',
       salt_composition: '',
@@ -202,13 +278,46 @@ export default function DashboardPage() {
       selling_price: '',
       stock_qty: ''
     });
-    loadStoreResources(store.id);
+    await loadStoreResources(store.id);
+  }
+
+  async function handleSaveInlineEdit(med) {
+    const newPrice = parseNumber(editMedValues.selling_price);
+    const newQty = Math.max(0, parseInt(editMedValues.stock_qty, 10) || 0);
+    if (newPrice <= 0) {
+      alert('Selling price must be greater than 0.');
+      return;
+    }
+
+    const { error } = await supabase
+      .from('medicines')
+      .update({ selling_price: newPrice, stock_qty: newQty })
+      .eq('id', med.id);
+
+    if (error) {
+      alert('Failed to update medicine: ' + error.message);
+      return;
+    }
+
+    await logComplianceUpdate(
+      store.id,
+      'Medicine Stock Updated',
+      `${med.name} (Qty: ${newQty}, Price: ₹${newPrice})`,
+      1
+    );
+    setEditingMedId(null);
+    await loadStoreResources(store.id);
   }
 
   async function handleDeleteMedicine(id, name) {
-    await supabase.from('medicines').delete().eq('id', id);
+    if (!window.confirm(`Delete "${name}" from your stock list?`)) return;
+    const { error } = await supabase.from('medicines').delete().eq('id', id);
+    if (error) {
+      alert('Failed to delete medicine: ' + error.message);
+      return;
+    }
     await logComplianceUpdate(store.id, 'Medicine Removed', name, 1);
-    loadStoreResources(store.id);
+    await loadStoreResources(store.id);
   }
 
   // Download Standard Sample CSV
@@ -241,6 +350,9 @@ export default function DashboardPage() {
         setCsvHeaders(headers);
         setCsvRows(results.data || []);
         setColMap(detectColumnMapping(headers));
+      },
+      error: (err) => {
+        alert('CSV Parse Error: ' + err.message);
       }
     });
   }
@@ -253,22 +365,28 @@ export default function DashboardPage() {
 
     setImportingCsv(true);
     const payload = csvRows
-      .filter((r) => r[colMap.name] && r[colMap.selling_price])
+      .filter((r) => r[colMap.name] && parseNumber(r[colMap.selling_price]) > 0)
       .map((r) => ({
         store_id: store.id,
         name: String(r[colMap.name]).trim(),
-        salt_composition: colMap.salt_composition ? String(r[colMap.salt_composition] || '').trim() : null,
-        manufacturer: colMap.manufacturer ? String(r[colMap.manufacturer] || '').trim() : null,
-        batch_no: colMap.batch_no ? String(r[colMap.batch_no] || '').trim() : null,
-        expiry_date: colMap.expiry_date ? String(r[colMap.expiry_date] || '').trim() : null,
-        purchase_price: colMap.purchase_price ? parseFloat(r[colMap.purchase_price]) || 0 : 0,
-        selling_price: parseFloat(r[colMap.selling_price]) || 0,
-        stock_qty: colMap.stock_qty ? parseInt(r[colMap.stock_qty], 10) || 0 : 0
+        salt_composition: colMap.salt_composition
+          ? String(r[colMap.salt_composition] || '').trim() || null
+          : null,
+        manufacturer: colMap.manufacturer
+          ? String(r[colMap.manufacturer] || '').trim() || null
+          : null,
+        batch_no: colMap.batch_no ? String(r[colMap.batch_no] || '').trim() || null : null,
+        expiry_date: colMap.expiry_date
+          ? String(r[colMap.expiry_date] || '').trim() || null
+          : null,
+        purchase_price: colMap.purchase_price ? Math.max(0, parseNumber(r[colMap.purchase_price])) : 0,
+        selling_price: parseNumber(r[colMap.selling_price]),
+        stock_qty: colMap.stock_qty ? Math.max(0, Math.round(parseNumber(r[colMap.stock_qty]))) : 0
       }));
 
     if (payload.length === 0) {
       setImportingCsv(false);
-      alert('No valid medicine rows found.');
+      alert('No valid medicine rows found. Check your MRP/Selling Price column mapping.');
       return;
     }
 
@@ -280,17 +398,27 @@ export default function DashboardPage() {
       return;
     }
 
-    await logComplianceUpdate(store.id, 'CSV Bulk Stock Upload', 'Imported via Smart CSV Mapper', payload.length);
+    await logComplianceUpdate(
+      store.id,
+      'CSV Bulk Stock Upload',
+      'Imported via Smart CSV Mapper',
+      payload.length
+    );
     setCsvRows([]);
     setCsvHeaders([]);
-    loadStoreResources(store.id);
+    if (csvInputRef.current) csvInputRef.current.value = '';
+    await loadStoreResources(store.id);
     alert(`${payload.length} medicines imported successfully!`);
   }
 
   // Inquiry Status Update
   async function updateInquiryStatus(id, status) {
-    await supabase.from('inquiries').update({ status }).eq('id', id);
-    loadStoreResources(store.id);
+    const { error } = await supabase.from('inquiries').update({ status }).eq('id', id);
+    if (error) {
+      alert('Failed to update inquiry status: ' + error.message);
+      return;
+    }
+    await loadStoreResources(store.id);
   }
 
   // Add 3-Day Advance Refill Reminder
@@ -301,9 +429,9 @@ export default function DashboardPage() {
     const { error } = await supabase.from('refill_reminders').insert([
       {
         store_id: store.id,
-        customer_name: remForm.customer_name,
-        customer_phone: remForm.customer_phone,
-        medicine_name: remForm.medicine_name,
+        customer_name: remForm.customer_name.trim(),
+        customer_phone: remForm.customer_phone.trim(),
+        medicine_name: remForm.medicine_name.trim(),
         start_date: remForm.start_date,
         duration_days: Number(remForm.duration_days)
       }
@@ -321,20 +449,30 @@ export default function DashboardPage() {
       start_date: new Date().toISOString().split('T')[0],
       duration_days: 30
     });
-    loadStoreResources(store.id);
+    await loadStoreResources(store.id);
   }
 
   // 1-Click WhatsApp Reminder Link
   async function sendWhatsAppReminder(rem) {
-    const cleanPhone = rem.customer_phone.replace(/\D/g, '');
-    const waNumber = cleanPhone.startsWith('91') ? cleanPhone : `91${cleanPhone}`;
+    const waNumber = toWhatsAppNumber(rem.customer_phone);
+    if (!waNumber) {
+      alert('Invalid customer WhatsApp number.');
+      return;
+    }
+
     const msg = encodeURIComponent(
       `Namaste ${rem.customer_name} ji,\n\n*${store.store_name}* se reminder: Aapki dawai *${rem.medicine_name}* agle 3 din mein khatam hone wali hai.\n\nKya hum aapke liye refill pack ready rakhein ya home delivery bhej dein? Reply karein ya call karein: ${store.phone}`
     );
 
-    window.open(`https://wa.me/${waNumber}?text=${msg}`, '_blank');
-    await supabase.from('refill_reminders').update({ is_sent: true }).eq('id', rem.id);
-    loadStoreResources(store.id);
+    window.open(`https://wa.me/${waNumber}?text=${msg}`, '_blank', 'noopener,noreferrer');
+    const { error } = await supabase
+      .from('refill_reminders')
+      .update({ is_sent: true })
+      .eq('id', rem.id);
+    if (error) {
+      console.error('Reminder update failed:', error);
+    }
+    await loadStoreResources(store.id);
   }
 
   // Save Store Compliance Settings
@@ -351,26 +489,30 @@ export default function DashboardPage() {
         .from('pharmacy-docs')
         .upload(filePath, licenseFile);
 
-      if (!upErr) {
-        const { data: urlData } = supabase.storage.from('pharmacy-docs').getPublicUrl(filePath);
-        license_doc_url = urlData.publicUrl;
+      if (upErr) {
+        setSavingSettings(false);
+        alert('License file upload failed: ' + upErr.message);
+        return;
       }
+
+      const { data: urlData } = supabase.storage.from('pharmacy-docs').getPublicUrl(filePath);
+      license_doc_url = urlData.publicUrl;
     }
 
     const { error } = await supabase
       .from('stores')
       .update({
-        store_name: settingsForm.store_name,
+        store_name: settingsForm.store_name.trim(),
         store_type: settingsForm.store_type,
-        address: settingsForm.address,
-        city: settingsForm.city,
-        phone: settingsForm.phone,
-        timings: settingsForm.timings,
-        drug_license_no: settingsForm.drug_license_no,
+        address: settingsForm.address.trim(),
+        city: settingsForm.city.trim(),
+        phone: settingsForm.phone.trim(),
+        timings: settingsForm.timings || null,
+        drug_license_no: settingsForm.drug_license_no.trim(),
         license_expiry: settingsForm.license_expiry || null,
         license_doc_url,
-        pharmacist_name: settingsForm.pharmacist_name,
-        pharmacist_reg_no: settingsForm.pharmacist_reg_no
+        pharmacist_name: settingsForm.pharmacist_name.trim(),
+        pharmacist_reg_no: settingsForm.pharmacist_reg_no.trim()
       })
       .eq('id', store.id);
 
@@ -380,39 +522,15 @@ export default function DashboardPage() {
       return;
     }
 
-    await logComplianceUpdate(store.id, 'License & Store Profile Updated', 'Compliance details saved', 0);
+    await logComplianceUpdate(
+      store.id,
+      'License & Store Profile Updated',
+      'Compliance details saved',
+      0
+    );
     setLicenseFile(null);
-    initDashboard();
+    await initDashboard();
     alert('Store compliance details updated!');
-  }
-
-  // Super Admin: Extend Subscription or Toggle Suspension
-  async function extendStorePlan(targetStore, days, planName) {
-    const baseDate =
-      new Date(targetStore.subscription_end_date) > new Date()
-        ? new Date(targetStore.subscription_end_date)
-        : new Date();
-    const newEnd = new Date(baseDate.getTime() + days * 24 * 60 * 60 * 1000).toISOString();
-
-    await supabase
-      .from('stores')
-      .update({
-        subscription_end_date: newEnd,
-        subscription_plan: planName,
-        is_manually_suspended: false
-      })
-      .eq('id', targetStore.id);
-
-    loadAllStores();
-  }
-
-  async function toggleSuspendStore(targetStore) {
-    await supabase
-      .from('stores')
-      .update({ is_manually_suspended: !targetStore.is_manually_suspended })
-      .eq('id', targetStore.id);
-
-    loadAllStores();
   }
 
   if (loading) {
@@ -423,45 +541,85 @@ export default function DashboardPage() {
     );
   }
 
+  if (authError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
+        <div className="bg-white border border-red-200 rounded-2xl p-6 max-w-md w-full text-center space-y-3 shadow-sm">
+          <AlertTriangle className="w-10 h-10 text-red-600 mx-auto" />
+          <h1 className="text-lg font-extrabold text-slate-900">Verification Error</h1>
+          <p className="text-xs text-red-700 leading-relaxed">{authError}</p>
+          <div className="flex justify-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={initDashboard}
+              className="bg-slate-900 text-white text-xs font-bold px-4 py-2 rounded-xl"
+            >
+              Retry
+            </button>
+            <Link
+              href="/login"
+              className="bg-slate-100 text-slate-800 text-xs font-bold px-4 py-2 rounded-xl"
+            >
+              Back to Login
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Dedicated Super Admin Panel — NEVER shows pharmacy store tabs or demo store
+  if (identity?.isSuperAdmin) {
+    return <SuperAdminShell identity={identity} />;
+  }
+
+  if (!store) {
+    return null;
+  }
+
   const todayStr = new Date().toISOString().split('T')[0];
-  const isExpired = store ? new Date(store.subscription_end_date) < new Date() : false;
+  const subInfo = getSubscriptionInfo(store);
+  const filteredMeds = medicines.filter((m) => {
+    const q = medSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      m.name?.toLowerCase().includes(q) ||
+      m.salt_composition?.toLowerCase().includes(q) ||
+      m.manufacturer?.toLowerCase().includes(q) ||
+      m.batch_no?.toLowerCase().includes(q)
+    );
+  });
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 pb-12">
-      {/* Top Navbar */}
+      {/* Store Owner Navbar */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="max-w-6xl mx-auto px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <ShieldCheck className="w-5 h-5 text-emerald-700" />
-              <span className="font-bold text-slate-900">
-                {store ? store.store_name : 'maheshwari tech solutions UP FSDA Admin'}
-              </span>
-              {profile?.role === 'super_admin' && (
-                <span className="bg-amber-100 text-amber-800 text-xs font-bold px-2 py-0.5 rounded-full">
-                  Super Admin
-                </span>
-              )}
+              <span className="font-extrabold text-slate-900">{store.store_name}</span>
             </div>
-            {store && (
-              <p className="text-xs text-slate-500 mt-0.5">
-                Plan valid till: {new Date(store.subscription_end_date).toLocaleDateString('en-IN')}
-              </p>
-            )}
+            <p className="text-xs text-slate-500 mt-0.5">
+              Plan valid till:{' '}
+              <strong className="text-slate-700">
+                {formatDateSafe(store.subscription_end_date)}
+              </strong>{' '}
+              • <span className="font-semibold">{subInfo.label}</span>
+            </p>
           </div>
 
           <div className="flex items-center gap-2">
-            {store && (
-              <a
-                href={`/${store.slug}`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold px-3 py-2 rounded-xl hover:bg-emerald-100"
-              >
-                Public QR Page <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-            )}
+            <a
+              href={`/${store.slug}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold px-3 py-2 rounded-xl hover:bg-emerald-100"
+            >
+              Public QR Page <ExternalLink className="w-3.5 h-3.5" />
+            </a>
             <button
+              type="button"
               onClick={handleLogout}
               className="inline-flex items-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold px-3 py-2 rounded-xl"
             >
@@ -472,72 +630,84 @@ export default function DashboardPage() {
       </header>
 
       <main className="max-w-6xl mx-auto px-4 mt-6 space-y-6">
-        {/* Grace Period Warning Banner */}
-        {store && isExpired && (
-          <div className="bg-red-50 border border-red-200 text-red-800 p-4 rounded-2xl flex items-center gap-3 text-sm">
-            <AlertTriangle className="w-5 h-5 text-red-600 shrink-0" />
+        {/* Subscription Warning Banner */}
+        {(subInfo.isExpired || subInfo.isExpiringSoon || subInfo.status === 'suspended') && (
+          <div
+            className={`p-4 rounded-2xl flex items-start gap-3 text-sm border ${
+              subInfo.isExpiringSoon
+                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                : 'bg-red-50 border-red-200 text-red-800'
+            }`}
+          >
+            <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
             <div>
-              <p className="font-bold">Subscription Expired (7-Day Grace Period Active)</p>
+              <p className="font-bold">
+                {subInfo.status === 'suspended'
+                  ? 'Store Portal Suspended by Admin'
+                  : subInfo.isExpiringSoon
+                    ? `Subscription Expiring Soon (${subInfo.daysRemaining} Days Left)`
+                    : subInfo.inGrace
+                      ? 'Subscription Expired (7-Day Grace Period Active)'
+                      : 'Subscription Expired — Public QR Portal Locked'}
+              </p>
               <p className="text-xs mt-0.5">
-                Please renew your plan with maheshwari tech solutions immediately to prevent automatic suspension of your counter QR portal.
+                Please contact <strong>MAHESHWARI TECH SOLUTIONS</strong> (+91 63970 91397) to renew your plan and keep your counter QR portal active.
               </p>
             </div>
           </div>
         )}
 
-        {/* Navigation Tabs */}
+        {/* Store Owner Tabs */}
         <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
-          {store && (
-            <>
-              <button
-                onClick={() => setActiveTab('inventory')}
-                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold ${
-                  activeTab === 'inventory' ? 'bg-emerald-700 text-white' : 'bg-white text-slate-600 border border-slate-200'
-                }`}
-              >
-                <Package className="w-4 h-4" /> Stock & CSV ({medicines.length})
-              </button>
-              <button
-                onClick={() => setActiveTab('inquiries')}
-                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold ${
-                  activeTab === 'inquiries' ? 'bg-emerald-700 text-white' : 'bg-white text-slate-600 border border-slate-200'
-                }`}
-              >
-                <MessageSquare className="w-4 h-4" /> Inquiries ({inquiries.filter((i) => i.status === 'pending').length})
-              </button>
-              <button
-                onClick={() => setActiveTab('reminders')}
-                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold ${
-                  activeTab === 'reminders' ? 'bg-emerald-700 text-white' : 'bg-white text-slate-600 border border-slate-200'
-                }`}
-              >
-                <BellRing className="w-4 h-4" /> WhatsApp Refills ({reminders.length})
-              </button>
-              <button
-                onClick={() => setActiveTab('settings')}
-                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold ${
-                  activeTab === 'settings' ? 'bg-emerald-700 text-white' : 'bg-white text-slate-600 border border-slate-200'
-                }`}
-              >
-                <Settings className="w-4 h-4" /> License & Mode
-              </button>
-            </>
-          )}
-
-          {profile?.role === 'super_admin' && (
-            <button
-              onClick={() => setActiveTab('super_admin')}
-              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold ${
-                activeTab === 'super_admin' ? 'bg-amber-600 text-white' : 'bg-amber-50 text-amber-900 border border-amber-200'
-              }`}
-            >
-              <Crown className="w-4 h-4" /> Super Admin ({allStores.length} Stores)
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setActiveTab('inventory')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold ${
+              activeTab === 'inventory'
+                ? 'bg-emerald-700 text-white'
+                : 'bg-white text-slate-600 border border-slate-200'
+            }`}
+          >
+            <Package className="w-4 h-4" /> Stock &amp; CSV ({medicines.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('inquiries')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold ${
+              activeTab === 'inquiries'
+                ? 'bg-emerald-700 text-white'
+                : 'bg-white text-slate-600 border border-slate-200'
+            }`}
+          >
+            <MessageSquare className="w-4 h-4" /> Inquiries (
+            {inquiries.filter((i) => i.status === 'pending').length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('reminders')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold ${
+              activeTab === 'reminders'
+                ? 'bg-emerald-700 text-white'
+                : 'bg-white text-slate-600 border border-slate-200'
+            }`}
+          >
+            <BellRing className="w-4 h-4" /> WhatsApp Refills ({reminders.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('settings')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold ${
+              activeTab === 'settings'
+                ? 'bg-emerald-700 text-white'
+                : 'bg-white text-slate-600 border border-slate-200'
+            }`}
+          >
+            <Settings className="w-4 h-4" /> License &amp; Mode
+          </button>
         </div>
 
         {/* TAB 1: INVENTORY & SMART CSV UPLOADER */}
-        {activeTab === 'inventory' && store && (
+        {activeTab === 'inventory' && (
           <div className="space-y-6">
             {/* Smart CSV Bulk Importer */}
             <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
@@ -548,7 +718,7 @@ export default function DashboardPage() {
                     Smart Bulk CSV Stock Upload (Marg / Vyapar / Busy / Excel)
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Upload any billing software CSV — columns auto-detect automatically.
+                    Upload any billing software CSV — columns auto-detect automatically (currency symbols like ₹ are cleaned safely).
                   </p>
                 </div>
                 <button
@@ -562,6 +732,7 @@ export default function DashboardPage() {
 
               <div className="mt-4">
                 <input
+                  ref={csvInputRef}
                   type="file"
                   accept=".csv"
                   onChange={handleCsvFileSelect}
@@ -578,6 +749,7 @@ export default function DashboardPage() {
                     {[
                       ['name', 'Medicine Name *'],
                       ['salt_composition', 'Salt / Composition'],
+                      ['manufacturer', 'Company / Mfg'],
                       ['batch_no', 'Batch No.'],
                       ['expiry_date', 'Expiry'],
                       ['purchase_price', 'PTR (Purchase)'],
@@ -602,20 +774,67 @@ export default function DashboardPage() {
                     ))}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={handleConfirmCsvImport}
-                    disabled={importingCsv}
-                    className="bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold px-5 py-2.5 rounded-xl"
-                  >
-                    {importingCsv ? 'Importing...' : `Confirm & Import ${csvRows.length} Medicines`}
-                  </button>
+                  {colMap.name && colMap.selling_price && csvRows.length > 0 && (
+                    <div className="overflow-x-auto bg-white border border-slate-200 rounded-lg">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="bg-slate-100 text-slate-600">
+                          <tr>
+                            <th className="py-2 px-3">Medicine (Preview)</th>
+                            <th className="py-2 px-3">PTR</th>
+                            <th className="py-2 px-3">MRP/PTC</th>
+                            <th className="py-2 px-3">Qty</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {csvRows.slice(0, 3).map((row, idx) => (
+                            <tr key={idx}>
+                              <td className="py-2 px-3 font-medium">{row[colMap.name]}</td>
+                              <td className="py-2 px-3">
+                                ₹{colMap.purchase_price ? parseNumber(row[colMap.purchase_price]).toFixed(2) : '0.00'}
+                              </td>
+                              <td className="py-2 px-3 font-bold">
+                                ₹{parseNumber(row[colMap.selling_price]).toFixed(2)}
+                              </td>
+                              <td className="py-2 px-3">
+                                {colMap.stock_qty ? Math.round(parseNumber(row[colMap.stock_qty])) : 0}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={handleConfirmCsvImport}
+                      disabled={importingCsv}
+                      className="bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold px-5 py-2.5 rounded-xl disabled:opacity-50"
+                    >
+                      {importingCsv ? 'Importing...' : `Confirm & Import ${csvRows.length} Medicines`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCsvRows([]);
+                        setCsvHeaders([]);
+                        if (csvInputRef.current) csvInputRef.current.value = '';
+                      }}
+                      className="bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-semibold px-4 py-2.5 rounded-xl"
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
 
             {/* Add Single Medicine Form */}
-            <form onSubmit={handleAddMedicine} className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4">
+            <form
+              onSubmit={handleAddMedicine}
+              className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4"
+            >
               <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
                 <Plus className="w-4 h-4 text-emerald-700" /> Add Single Medicine
               </h2>
@@ -637,6 +856,13 @@ export default function DashboardPage() {
                 />
                 <input
                   type="text"
+                  placeholder="Company / Manufacturer"
+                  value={medForm.manufacturer}
+                  onChange={(e) => setMedForm({ ...medForm, manufacturer: e.target.value })}
+                  className="px-3 py-2 border border-slate-300 rounded-xl text-sm"
+                />
+                <input
+                  type="text"
                   placeholder="Batch No."
                   value={medForm.batch_no}
                   onChange={(e) => setMedForm({ ...medForm, batch_no: e.target.value })}
@@ -652,6 +878,7 @@ export default function DashboardPage() {
                 <input
                   type="number"
                   step="0.01"
+                  min="0"
                   placeholder="Purchase Price (PTR)"
                   value={medForm.purchase_price}
                   onChange={(e) => setMedForm({ ...medForm, purchase_price: e.target.value })}
@@ -660,6 +887,7 @@ export default function DashboardPage() {
                 <input
                   type="number"
                   step="0.01"
+                  min="0.01"
                   required
                   placeholder="Selling Price / MRP *"
                   value={medForm.selling_price}
@@ -668,23 +896,36 @@ export default function DashboardPage() {
                 />
                 <input
                   type="number"
+                  min="0"
                   required
                   placeholder="Stock Qty *"
                   value={medForm.stock_qty}
                   onChange={(e) => setMedForm({ ...medForm, stock_qty: e.target.value })}
                   className="px-3 py-2 border border-slate-300 rounded-xl text-sm"
                 />
-                <button
-                  type="submit"
-                  className="bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold rounded-xl py-2"
-                >
-                  Add to Stock
-                </button>
               </div>
+              <button
+                type="submit"
+                className="bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold rounded-xl px-6 py-2.5"
+              >
+                Add to Stock
+              </button>
             </form>
 
             {/* Current Stock Table */}
             <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
+              <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <h3 className="text-sm font-bold text-slate-800">
+                  Live Stock Inventory ({filteredMeds.length} items)
+                </h3>
+                <input
+                  type="text"
+                  placeholder="Filter stock by name, salt, batch..."
+                  value={medSearch}
+                  onChange={(e) => setMedSearch(e.target.value)}
+                  className="px-3 py-1.5 border border-slate-300 rounded-xl text-xs w-full sm:w-64"
+                />
+              </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead className="bg-slate-100 text-xs uppercase text-slate-600 border-b border-slate-200">
@@ -698,28 +939,116 @@ export default function DashboardPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {medicines.map((m) => (
-                      <tr key={m.id}>
-                        <td className="py-3 px-4">
-                          <p className="font-semibold">{m.name}</p>
-                          <p className="text-xs text-slate-500">{m.salt_composition}</p>
-                        </td>
-                        <td className="py-3 px-4 text-xs text-slate-600">
-                          {m.batch_no || '-'} | {m.expiry_date || '-'}
-                        </td>
-                        <td className="py-3 px-4">₹{Number(m.purchase_price || 0).toFixed(2)}</td>
-                        <td className="py-3 px-4 font-bold">₹{Number(m.selling_price).toFixed(2)}</td>
-                        <td className="py-3 px-4 font-semibold">{m.stock_qty}</td>
-                        <td className="py-3 px-4 text-right">
-                          <button
-                            onClick={() => handleDeleteMedicine(m.id, m.name)}
-                            className="text-red-600 hover:bg-red-50 p-1.5 rounded-lg"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                    {filteredMeds.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-8 text-center text-sm text-slate-500">
+                          No medicines in stock yet. Add one above or import via CSV.
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      filteredMeds.map((m) => {
+                        const isEditing = editingMedId === m.id;
+                        return (
+                          <tr key={m.id}>
+                            <td className="py-3 px-4">
+                              <p className="font-semibold">{m.name}</p>
+                              <p className="text-xs text-slate-500">{m.salt_composition}</p>
+                              {m.manufacturer && (
+                                <p className="text-[11px] text-slate-400">{m.manufacturer}</p>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-xs text-slate-600">
+                              {m.batch_no || '-'} | {m.expiry_date || '-'}
+                            </td>
+                            <td className="py-3 px-4">₹{Number(m.purchase_price || 0).toFixed(2)}</td>
+                            <td className="py-3 px-4 font-bold">
+                              {isEditing ? (
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0.01"
+                                  value={editMedValues.selling_price}
+                                  onChange={(e) =>
+                                    setEditMedValues({
+                                      ...editMedValues,
+                                      selling_price: e.target.value
+                                    })
+                                  }
+                                  className="w-20 px-2 py-1 border border-emerald-400 rounded-lg text-xs"
+                                />
+                              ) : (
+                                `₹${Number(m.selling_price).toFixed(2)}`
+                              )}
+                            </td>
+                            <td className="py-3 px-4 font-semibold">
+                              {isEditing ? (
+                                <input
+                                  type="number"
+                                  min="0"
+                                  value={editMedValues.stock_qty}
+                                  onChange={(e) =>
+                                    setEditMedValues({
+                                      ...editMedValues,
+                                      stock_qty: e.target.value
+                                    })
+                                  }
+                                  className="w-16 px-2 py-1 border border-emerald-400 rounded-lg text-xs"
+                                />
+                              ) : (
+                                m.stock_qty
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-right">
+                              <div className="inline-flex items-center gap-1">
+                                {isEditing ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSaveInlineEdit(m)}
+                                      className="text-emerald-700 hover:bg-emerald-50 p-1.5 rounded-lg"
+                                      title="Save"
+                                    >
+                                      <Check className="w-4 h-4" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingMedId(null)}
+                                      className="text-slate-500 hover:bg-slate-100 p-1.5 rounded-lg"
+                                      title="Cancel"
+                                    >
+                                      <X className="w-4 h-4" />
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingMedId(m.id);
+                                      setEditMedValues({
+                                        selling_price: String(m.selling_price),
+                                        stock_qty: String(m.stock_qty)
+                                      });
+                                    }}
+                                    className="text-slate-600 hover:bg-slate-100 p-1.5 rounded-lg"
+                                    title="Edit Price/Qty"
+                                  >
+                                    <Pencil className="w-4 h-4" />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteMedicine(m.id, m.name)}
+                                  className="text-red-600 hover:bg-red-50 p-1.5 rounded-lg"
+                                  title="Delete"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -728,57 +1057,86 @@ export default function DashboardPage() {
         )}
 
         {/* TAB 2: CUSTOMER INQUIRIES */}
-        {activeTab === 'inquiries' && store && (
+        {activeTab === 'inquiries' && (
           <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4">
             <h2 className="text-base font-bold text-slate-900">Customer Medicine Inquiries</h2>
             {inquiries.length === 0 ? (
               <p className="text-sm text-slate-500">No customer inquiries yet.</p>
             ) : (
               <div className="space-y-3">
-                {inquiries.map((inq) => (
-                  <div key={inq.id} className="p-4 border border-slate-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div>
-                      <p className="font-bold text-slate-900">
-                        {inq.customer_name} • <span className="text-emerald-700">{inq.customer_phone}</span>
-                      </p>
-                      <p className="text-sm text-slate-700 mt-1">{inq.medicine_requested}</p>
-                      {inq.prescription_url && (
-                        <a
-                          href={inq.prescription_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-block mt-1.5 text-xs text-blue-700 underline font-medium"
-                        >
-                          View Uploaded Prescription
-                        </a>
-                      )}
-                    </div>
-                    <select
-                      value={inq.status}
-                      onChange={(e) => updateInquiryStatus(inq.id, e.target.value)}
-                      className="px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold bg-slate-50"
+                {inquiries.map((inq) => {
+                  const waPhone = toWhatsAppNumber(inq.customer_phone);
+                  return (
+                    <div
+                      key={inq.id}
+                      className="p-4 border border-slate-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                     >
-                      <option value="pending">Pending</option>
-                      <option value="available">Available</option>
-                      <option value="delivered">Delivered</option>
-                      <option value="closed">Closed</option>
-                    </select>
-                  </div>
-                ))}
+                      <div className="space-y-1">
+                        <p className="font-bold text-slate-900">
+                          {inq.customer_name} •{' '}
+                          <span className="text-emerald-700">{inq.customer_phone}</span>
+                        </p>
+                        <p className="text-sm text-slate-700">{inq.medicine_requested}</p>
+                        <div className="flex flex-wrap items-center gap-3 text-xs pt-0.5">
+                          <span className="text-slate-400">
+                            {formatDateSafe(inq.created_at, true)}
+                          </span>
+                          {inq.prescription_url && (
+                            <a
+                              href={inq.prescription_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-blue-700 underline font-medium"
+                            >
+                              View Prescription
+                            </a>
+                          )}
+                          {waPhone && (
+                            <a
+                              href={`https://wa.me/${waPhone}?text=${encodeURIComponent(
+                                `Namaste ${inq.customer_name} ji, ${store.store_name} se aapki medicine inquiry ke bare mein reply.`
+                              )}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-green-700 font-semibold hover:underline"
+                            >
+                              Reply on WhatsApp
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                      <select
+                        value={inq.status}
+                        onChange={(e) => updateInquiryStatus(inq.id, e.target.value)}
+                        className="px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold bg-slate-50"
+                      >
+                        <option value="pending">Pending</option>
+                        <option value="available">Available</option>
+                        <option value="delivered">Delivered</option>
+                        <option value="closed">Closed</option>
+                      </select>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
         )}
 
         {/* TAB 3: 3-DAY ADVANCE WHATSAPP REFILL REMINDERS */}
-        {activeTab === 'reminders' && store && (
+        {activeTab === 'reminders' && (
           <div className="space-y-6">
-            <form onSubmit={handleAddReminder} className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4">
-              <h2 className="text-base font-bold text-slate-900">Add Patient Medicine Refill Schedule</h2>
+            <form
+              onSubmit={handleAddReminder}
+              className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4"
+            >
+              <h2 className="text-base font-bold text-slate-900">
+                Add Patient Medicine Refill Schedule
+              </h2>
               <p className="text-xs text-slate-500">
                 System automatically highlights patients 3 days before their course finishes.
               </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-6 gap-3">
                 <input
                   type="text"
                   required
@@ -804,10 +1162,18 @@ export default function DashboardPage() {
                   className="px-3 py-2 border border-slate-300 rounded-xl text-sm"
                 />
                 <input
+                  type="date"
+                  required
+                  title="Course Start Date"
+                  value={remForm.start_date}
+                  onChange={(e) => setRemForm({ ...remForm, start_date: e.target.value })}
+                  className="px-3 py-2 border border-slate-300 rounded-xl text-sm"
+                />
+                <input
                   type="number"
                   required
                   min={4}
-                  placeholder="Course Days (e.g. 7 or 30)"
+                  placeholder="Course Days"
                   value={remForm.duration_days}
                   onChange={(e) => setRemForm({ ...remForm, duration_days: e.target.value })}
                   className="px-3 py-2 border border-slate-300 rounded-xl text-sm"
@@ -827,16 +1193,19 @@ export default function DashboardPage() {
                 <p className="text-sm text-slate-500">No refill reminders added yet.</p>
               ) : (
                 reminders.map((rem) => {
-                  const isDue = rem.reminder_date <= todayStr;
+                  const alertDate = getReminderDateFallback(rem);
+                  const isDue = alertDate && alertDate <= todayStr;
                   return (
                     <div
                       key={rem.id}
                       className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                        isDue && !rem.is_sent ? 'bg-amber-50 border-amber-300' : 'bg-slate-50 border-slate-200'
+                        isDue && !rem.is_sent
+                          ? 'bg-amber-50 border-amber-300'
+                          : 'bg-slate-50 border-slate-200'
                       }`}
                     >
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <p className="font-bold text-slate-900">{rem.customer_name}</p>
                           {isDue && !rem.is_sent && (
                             <span className="bg-amber-200 text-amber-900 text-[11px] font-bold px-2 py-0.5 rounded-full">
@@ -850,11 +1219,14 @@ export default function DashboardPage() {
                           )}
                         </div>
                         <p className="text-xs text-slate-600 mt-1">
-                          Medicine: <span className="font-semibold">{rem.medicine_name}</span> ({rem.duration_days} days) • Alert Date: {rem.reminder_date}
+                          Medicine: <span className="font-semibold">{rem.medicine_name}</span> (
+                          {rem.duration_days} days) • Alert Date:{' '}
+                          {alertDate ? formatDateSafe(alertDate) : 'N/A'}
                         </p>
                       </div>
 
                       <button
+                        type="button"
                         onClick={() => sendWhatsAppReminder(rem)}
                         className="inline-flex items-center justify-center gap-1.5 bg-green-600 hover:bg-green-700 text-white text-xs font-semibold px-4 py-2.5 rounded-xl shrink-0"
                       >
@@ -870,11 +1242,16 @@ export default function DashboardPage() {
 
         {/* TAB 4: LICENSE & STORE SETTINGS */}
         {activeTab === 'settings' && settingsForm && (
-          <form onSubmit={handleSaveSettings} className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4">
-            <h2 className="text-base font-bold text-slate-900">UP FSDA License & Store Settings</h2>
+          <form
+            onSubmit={handleSaveSettings}
+            className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4"
+          >
+            <h2 className="text-base font-bold text-slate-900">UP FSDA License &amp; Store Settings</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Store Name</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Store Name
+                </label>
                 <input
                   type="text"
                   required
@@ -884,7 +1261,9 @@ export default function DashboardPage() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Pharmacy Mode (PTR/PTC Toggle)</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Pharmacy Mode (PTR/PTC Toggle)
+                </label>
                 <select
                   value={settingsForm.store_type}
                   onChange={(e) => setSettingsForm({ ...settingsForm, store_type: e.target.value })}
@@ -895,46 +1274,43 @@ export default function DashboardPage() {
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Drug License No. (Form 20/21)</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Street Address
+                </label>
                 <input
                   type="text"
                   required
-                  value={settingsForm.drug_license_no}
-                  onChange={(e) => setSettingsForm({ ...settingsForm, drug_license_no: e.target.value })}
+                  value={settingsForm.address || ''}
+                  onChange={(e) => setSettingsForm({ ...settingsForm, address: e.target.value })}
                   className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl"
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">License Expiry Date</label>
-                <input
-                  type="date"
-                  value={settingsForm.license_expiry || ''}
-                  onChange={(e) => setSettingsForm({ ...settingsForm, license_expiry: e.target.value })}
-                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Registered Pharmacist Name</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">City</label>
                 <input
                   type="text"
                   required
-                  value={settingsForm.pharmacist_name}
-                  onChange={(e) => setSettingsForm({ ...settingsForm, pharmacist_name: e.target.value })}
+                  value={settingsForm.city || ''}
+                  onChange={(e) => setSettingsForm({ ...settingsForm, city: e.target.value })}
                   className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl"
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">UP Pharmacy Council Reg No.</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Store Phone / WhatsApp
+                </label>
                 <input
-                  type="text"
+                  type="tel"
                   required
-                  value={settingsForm.pharmacist_reg_no}
-                  onChange={(e) => setSettingsForm({ ...settingsForm, pharmacist_reg_no: e.target.value })}
+                  value={settingsForm.phone || ''}
+                  onChange={(e) => setSettingsForm({ ...settingsForm, phone: e.target.value })}
                   className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl"
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Store Timings</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Store Timings
+                </label>
                 <input
                   type="text"
                   value={settingsForm.timings || ''}
@@ -943,83 +1319,91 @@ export default function DashboardPage() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Upload Drug License PDF / Photo</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Drug License No. (Form 20/21)
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={settingsForm.drug_license_no}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, drug_license_no: e.target.value })
+                  }
+                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  License Expiry Date
+                </label>
+                <input
+                  type="date"
+                  value={settingsForm.license_expiry || ''}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, license_expiry: e.target.value })
+                  }
+                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Registered Pharmacist Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={settingsForm.pharmacist_name}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, pharmacist_name: e.target.value })
+                  }
+                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  UP Pharmacy Council Reg No.
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={settingsForm.pharmacist_reg_no}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, pharmacist_reg_no: e.target.value })
+                  }
+                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Upload Drug License PDF / Photo
+                </label>
                 <input
                   type="file"
                   accept="image/*,.pdf"
                   onChange={(e) => setLicenseFile(e.target.files?.[0] || null)}
-                  className="w-full text-xs text-slate-600 pt-1.5"
+                  className="w-full text-xs text-slate-600 pt-1"
                 />
+                {settingsForm.license_doc_url && (
+                  <a
+                    href={settingsForm.license_doc_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline mt-2"
+                  >
+                    View Current Uploaded License <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
               </div>
             </div>
 
             <button
               type="submit"
               disabled={savingSettings}
-              className="bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold px-6 py-2.5 rounded-xl"
+              className="bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold px-6 py-2.5 rounded-xl disabled:opacity-50"
             >
               {savingSettings ? 'Saving...' : 'Save Compliance Details'}
             </button>
           </form>
-        )}
-
-        {/* TAB 5: SUPER ADMIN PANEL */}
-        {activeTab === 'super_admin' && profile?.role === 'super_admin' && (
-          <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-4">
-            <h2 className="text-base font-bold text-slate-900">maheshwari tech solutions Super Admin — Client Stores</h2>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead className="bg-slate-100 text-xs uppercase text-slate-600">
-                  <tr>
-                    <th className="py-3 px-4">Store & City</th>
-                    <th className="py-3 px-4">Mode & DL</th>
-                    <th className="py-3 px-4">Plan & Expiry</th>
-                    <th className="py-3 px-4">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {allStores.map((st) => (
-                    <tr key={st.id}>
-                      <td className="py-3 px-4">
-                        <p className="font-bold">{st.store_name}</p>
-                        <p className="text-xs text-slate-500">{st.city} • /{st.slug}</p>
-                      </td>
-                      <td className="py-3 px-4 text-xs">
-                        <p className="uppercase font-semibold">{st.store_type}</p>
-                        <p className="text-slate-500">{st.drug_license_no}</p>
-                      </td>
-                      <td className="py-3 px-4 text-xs">
-                        <p className="font-semibold uppercase">{st.subscription_plan}</p>
-                        <p>{new Date(st.subscription_end_date).toLocaleDateString('en-IN')}</p>
-                      </td>
-                      <td className="py-3 px-4 flex flex-wrap gap-2 text-xs">
-                        <button
-                          onClick={() => extendStorePlan(st, 30, 'monthly')}
-                          className="bg-emerald-100 text-emerald-800 font-semibold px-2.5 py-1.5 rounded-lg"
-                        >
-                          +30 Days
-                        </button>
-                        <button
-                          onClick={() => extendStorePlan(st, 365, 'yearly')}
-                          className="bg-blue-100 text-blue-800 font-semibold px-2.5 py-1.5 rounded-lg"
-                        >
-                          +1 Year
-                        </button>
-                        <button
-                          onClick={() => toggleSuspendStore(st)}
-                          className={`font-semibold px-2.5 py-1.5 rounded-lg ${
-                            st.is_manually_suspended ? 'bg-green-600 text-white' : 'bg-red-100 text-red-700'
-                          }`}
-                        >
-                          {st.is_manually_suspended ? 'Activate' : 'Suspend'}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
         )}
       </main>
     </div>
